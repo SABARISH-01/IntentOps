@@ -184,6 +184,26 @@ function buildAdvisorReply(input, resources) {
   ].join("\n");
 }
 
+function isRepoRequiredIntent(intentType) {
+  return intentType === "node" || intentType === "api";
+}
+
+function parseRepoName(repoUrl) {
+  if (!repoUrl) return "unknown-repo";
+  const cleaned = repoUrl.replace(/\.git$/, "");
+  const parts = cleaned.split("/").filter(Boolean);
+  if (parts.length < 2) return cleaned;
+  return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+}
+
+function mockRepoTech(input) {
+  const lower = input.toLowerCase();
+  if (lower.includes("node") || lower.includes("api")) return "Node.js";
+  if (lower.includes("python") || lower.includes("flask") || lower.includes("django")) return "Python";
+  if (lower.includes("java") || lower.includes("spring")) return "Java";
+  return "Auto-detected";
+}
+
 // ─── MISSION DATA ─────────────────────────────────────────────────────────────
 const XP_PER_STEP = 120;
 const MISSION_STEPS = [
@@ -1074,57 +1094,264 @@ function LearnView({ xp, onXpGain }) {
 function QuickDeployView({ onResourceAdd }) {
   const [input, setInput] = useState("");
   const [result, setResult] = useState(null);
+  const [plan, setPlan] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [deployError, setDeployError] = useState("");
   const [deployed, setDeployed] = useState(false);
   const [termLines, setTermLines] = useState([]);
+  const [env, setEnv] = useState("staging");
+  const [region, setRegion] = useState("ap-south-1");
+  const [strategy, setStrategy] = useState("balanced");
+  const [approval, setApproval] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [repoProvider, setRepoProvider] = useState("github");
+  const [repoUrl, setRepoUrl] = useState("https://github.com/acme-cloud/sample-app");
+  const [repoBranch, setRepoBranch] = useState("main");
+  const [repoToken, setRepoToken] = useState("ghp_xxxxxdemo");
+  const [repoConnected, setRepoConnected] = useState(false);
+  const [repoConnecting, setRepoConnecting] = useState(false);
+  const [repoMeta, setRepoMeta] = useState(null);
+  const [repoLogs, setRepoLogs] = useState([]);
 
   const suggestions = [
     "Deploy Node.js app for 100 users",
     "Create S3 bucket for logs",
     "Set up a REST API backend",
+    "Launch a production-ready API with monitoring",
   ];
+
+  const strategyMap = {
+    lean: { mult: 0.8, label: "Lean cost", color: C.green },
+    balanced: { mult: 1, label: "Balanced", color: C.blue },
+    performance: { mult: 1.35, label: "Performance", color: C.purple },
+  };
+
+  const typeCost = {
+    EC2: 12.5,
+    S3: 1.2,
+    RDS: 11.6,
+    IAM: 0,
+    Lambda: 0.9,
+    "API GW": 1.1,
+    DynamoDB: 0.8,
+  };
+
+  function inferIntentType(text) {
+    const lower = text.toLowerCase();
+    if (lower.includes("s3") || lower.includes("bucket") || lower.includes("storage") || lower.includes("log")) return "s3";
+    if (lower.includes("api") || lower.includes("lambda") || lower.includes("serverless") || lower.includes("function")) return "api";
+    if (lower.includes("node") || lower.includes("app") || lower.includes("server") || lower.includes("deploy")) return "node";
+    return "unknown";
+  }
+
+  function calculateConfidence(text, intentType, warningCount) {
+    const lower = text.toLowerCase();
+    const clarity = ["production", "secure", "users", "region", "api", "node", "s3", "database"].filter(k => lower.includes(k)).length;
+    const base = intentType === "unknown" ? 62 : 78;
+    const clarityBoost = Math.min(16, clarity * 3);
+    const warningPenalty = warningCount > 0 ? 6 : 0;
+    return Math.max(55, Math.min(98, base + clarityBoost - warningPenalty));
+  }
+
+  function getPlanNarrative(confidence, estCost, resourcesCount) {
+    return [
+      `Intent confidence: ${confidence}% with ${resourcesCount} resources in proposed architecture.`,
+      `Estimated monthly run-rate: $${estCost.toFixed(2)} (${env}, ${region}).`,
+      "Delivery acceleration: from 2-4 hours manual setup to under 4 minutes with IntentOps.",
+      "Governance-ready: security posture, risk flags, and deployment trace included by default.",
+    ];
+  }
 
   function handleDeploy() {
     if (!input.trim()) return;
     setLoading(true);
+    setDeployError("");
     setResult(null);
+    setPlan(null);
     setDeployed(false);
+    setTermLines([]);
+    setApproval(false);
     setTimeout(() => {
-      setResult(detectIntent(input));
+      const detected = detectIntent(input);
+      const intentType = inferIntentType(input);
+      if (isRepoRequiredIntent(intentType) && !repoConnected) {
+        setLoading(false);
+        setDeployError("Repository access required for application deployment. Connect your GitHub repo first.");
+        return;
+      }
+      const confidence = calculateConfidence(input, intentType, detected.warnings.length);
+      const mult = strategyMap[strategy].mult;
+
+      const plannedResources = detected.resources.map((r, idx) => {
+        const base = typeCost[r.type] ?? 2;
+        const amount = Number((base * mult).toFixed(2));
+        return {
+          id: `qd-${idx}-${Date.now()}`,
+          type: r.type,
+          name: `${r.name}-${env}`,
+          detail: `${r.detail} · ${region}`,
+          region,
+          status: "healthy",
+          security: detected.security,
+          cost: amount,
+          created: new Date().toISOString().split("T")[0],
+        };
+      });
+
+      const estimatedCost = plannedResources.reduce((s, r) => s + r.cost, 0);
+
+      setResult(detected);
+      setPlan({
+        intentType,
+        confidence,
+        estimatedCost,
+        plannedResources,
+        repoRequired: isRepoRequiredIntent(intentType),
+        narrative: getPlanNarrative(confidence, estimatedCost, plannedResources.length),
+      });
       setLoading(false);
     }, 1200);
   }
 
+  function handleRepoConnect() {
+    if (!repoUrl.trim() || !repoBranch.trim() || !repoToken.trim()) {
+      setDeployError("Repo URL, branch, and token are required for GitHub connection.");
+      return;
+    }
+
+    setDeployError("");
+    setRepoConnecting(true);
+    const repoName = parseRepoName(repoUrl);
+    const logs = [
+      `→ Initializing ${repoProvider} connector...`,
+      `→ Validating token scope (repo:read, actions:read)...`,
+      `✓ Token scope valid`,
+      `→ Resolving repository: ${repoName}`,
+      `→ Checking branch: ${repoBranch}`,
+      `✓ Branch found`,
+      "→ Detecting build config (Dockerfile/package.json/workflow)...",
+      "✓ Build config detected",
+      "✓ Repository connected.",
+    ];
+    setRepoLogs(logs);
+    setTimeout(() => {
+      setRepoMeta({
+        provider: repoProvider,
+        name: repoName,
+        branch: repoBranch,
+        runtime: mockRepoTech(input || "node api"),
+      });
+      setRepoConnected(true);
+      setRepoConnecting(false);
+    }, logs.length * 170 + 250);
+  }
+
   function handleExecute() {
+    if (!result || !plan || !approval) return;
     const r = result;
+    const includeRepoFlow = plan.repoRequired;
     const lines = [
       `# Executing: "${input}"`,
+      `→ Environment: ${env} · Region: ${region} · Strategy: ${strategyMap[strategy].label}`,
       "→ Parsing intent...",
       `✓ Detected: ${r.title}`,
+      `✓ Confidence score: ${plan.confidence}%`,
+      ...(includeRepoFlow ? [
+        `→ Pulling source from ${repoMeta?.name || parseRepoName(repoUrl)} (${repoMeta?.branch || repoBranch})`,
+        "✓ Repository clone complete",
+        `→ Runtime detected: ${repoMeta?.runtime || "Node.js"}`,
+        "→ Building application artifact...",
+        "✓ Build successful",
+        "→ Publishing artifact to deployment registry...",
+        "✓ Artifact published",
+      ] : [
+        "# Infra-only intent: repository access not required",
+      ]),
+      "→ Running policy and budget guardrails...",
+      "✓ Guardrails passed (IAM, encryption, budget cap)",
       "→ Generating infrastructure plan...",
       `✓ ${r.resources.length} resources identified`,
-      ...r.resources.flatMap(res => [
+      ...plan.plannedResources.flatMap(res => [
         `→ Creating ${res.type}: ${res.name}`,
         `✓ ${res.type} provisioned`,
       ]),
       r.warnings.length > 0 ? `⚠ ${r.warnings[0]}` : "✓ No security warnings",
       `✓ Security score: ${r.security}`,
-      `✓ Estimated cost: ${r.cost}`,
+      `✓ Estimated monthly cost: $${plan.estimatedCost.toFixed(2)}`,
+      "✓ Deployment analytics event emitted",
       "✓ Deployment complete.",
     ];
     setTermLines(lines);
-    setTimeout(() => { setDeployed(true); onResourceAdd(); }, lines.length * 185 + 500);
+    setTimeout(() => { setDeployed(true); onResourceAdd(plan.plannedResources); }, lines.length * 185 + 500);
+  }
+
+  function handleCopySummary() {
+    if (!plan) return;
+    const summary = [
+      "IntentOps Quick Deploy Executive Summary",
+      `Intent: ${input}`,
+      `Confidence: ${plan.confidence}%`,
+      `Environment: ${env}`,
+      `Region: ${region}`,
+      `Strategy: ${strategyMap[strategy].label}`,
+      `Estimated Monthly Cost: $${plan.estimatedCost.toFixed(2)}`,
+      `Security Score: ${result?.security || "N/A"}`,
+      ...plan.narrative,
+    ].join("\n");
+
+    if (navigator?.clipboard?.writeText) {
+      navigator.clipboard.writeText(summary);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1400);
+    }
   }
 
   return (
-    <div style={{ maxWidth: 620 }}>
+    <div style={{ maxWidth: 920 }}>
       <div style={{ marginBottom: 24 }}>
         <div style={{ fontSize: 18, fontWeight: 700, color: C.textPrimary }}>Quick Deploy</div>
-        <div style={{ fontSize: 12, color: C.textSecondary, marginTop: 2 }}>Describe what you need — IntentOps handles the rest.</div>
+        <div style={{ fontSize: 12, color: C.textSecondary, marginTop: 2 }}>Pitch-ready autonomous deployment: intent → architecture → governance → execution.</div>
+      </div>
+
+      <div style={{ background: C.bg2, border: `1px solid ${C.border}`, borderRadius: 12, padding: "1.2rem", marginBottom: 16 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+          <div style={{ fontSize: 12, color: C.textPrimary, fontWeight: 700 }}>Source Repository Access (MVP)</div>
+          {repoConnected
+            ? <Tag color={C.green} dim={C.greenDim}>Connected</Tag>
+            : <Tag color={C.amber} dim={C.amberDim}>Not Connected</Tag>}
+        </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "120px 1fr 150px", gap: 8 }}>
+          <select value={repoProvider} onChange={e => setRepoProvider(e.target.value)} style={{ background: C.bg0, border: `1px solid ${C.border}`, borderRadius: 6, color: C.textPrimary, padding: "8px", fontFamily: font, fontSize: 12 }}>
+            <option value="github">GitHub</option>
+          </select>
+          <input value={repoUrl} onChange={e => setRepoUrl(e.target.value)} placeholder="https://github.com/org/repo" style={{ background: C.bg0, border: `1px solid ${C.border}`, borderRadius: 6, color: C.textPrimary, padding: "8px 10px", fontFamily: font, fontSize: 12, outline: "none" }} />
+          <input value={repoBranch} onChange={e => setRepoBranch(e.target.value)} placeholder="main" style={{ background: C.bg0, border: `1px solid ${C.border}`, borderRadius: 6, color: C.textPrimary, padding: "8px 10px", fontFamily: font, fontSize: 12, outline: "none" }} />
+        </div>
+
+        <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+          <input type="password" value={repoToken} onChange={e => setRepoToken(e.target.value)} placeholder="GitHub token (read-only for MVP)" style={{ flex: 1, background: C.bg0, border: `1px solid ${C.border}`, borderRadius: 6, color: C.textPrimary, padding: "8px 10px", fontFamily: font, fontSize: 12, outline: "none" }} />
+          <button onClick={handleRepoConnect} disabled={repoConnecting} style={{ background: repoConnecting ? C.bg3 : C.blue, color: repoConnecting ? C.textMuted : "#fff", border: "none", borderRadius: 6, padding: "8px 12px", fontFamily: font, fontWeight: 700, fontSize: 12, cursor: repoConnecting ? "not-allowed" : "pointer" }}>
+            {repoConnecting ? "CONNECTING..." : "CONNECT REPO"}
+          </button>
+        </div>
+
+        {!!repoLogs.length && !repoConnected && <Terminal lines={repoLogs} speed={140} />}
+
+        {repoConnected && repoMeta && (
+          <div style={{ marginTop: 10, background: C.bg0, border: `1px solid ${C.border}`, borderRadius: 8, padding: "9px 10px", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <div style={{ fontSize: 11, color: C.textSecondary, fontFamily: font }}>
+              {repoMeta.name} · {repoMeta.branch} · {repoMeta.runtime}
+            </div>
+            <button onClick={() => { setRepoConnected(false); setRepoMeta(null); setRepoLogs([]); }} style={{ background: C.bg3, color: C.textSecondary, border: `1px solid ${C.border}`, borderRadius: 5, padding: "4px 8px", fontSize: 11, fontFamily: font, cursor: "pointer" }}>
+              Disconnect
+            </button>
+          </div>
+        )}
       </div>
 
       <div style={{ background: C.bg2, border: `1px solid ${C.border}`, borderRadius: 12, padding: "1.5rem", marginBottom: 16 }}>
-        <div style={{ fontSize: 11, color: C.textMuted, fontFamily: font, marginBottom: 10, letterSpacing: 0.5 }}>// DESCRIBE YOUR REQUIREMENT</div>
+        <div style={{ fontSize: 11, color: C.textMuted, fontFamily: font, marginBottom: 10, letterSpacing: 0.5 }}>// DESCRIBE BUSINESS INTENT</div>
         <textarea
           value={input}
           onChange={e => setInput(e.target.value)}
@@ -1147,6 +1374,34 @@ function QuickDeployView({ onResourceAdd }) {
             }}>{s}</button>
           ))}
         </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8, marginTop: 10 }}>
+          <div>
+            <div style={{ fontSize: 10, color: C.textMuted, fontFamily: font, marginBottom: 4 }}>ENV</div>
+            <select value={env} onChange={e => setEnv(e.target.value)} style={{ width: "100%", background: C.bg0, border: `1px solid ${C.border}`, borderRadius: 6, color: C.textPrimary, padding: "8px 10px", fontFamily: font, fontSize: 12 }}>
+              <option value="dev">dev</option>
+              <option value="staging">staging</option>
+              <option value="prod">prod</option>
+            </select>
+          </div>
+          <div>
+            <div style={{ fontSize: 10, color: C.textMuted, fontFamily: font, marginBottom: 4 }}>REGION</div>
+            <select value={region} onChange={e => setRegion(e.target.value)} style={{ width: "100%", background: C.bg0, border: `1px solid ${C.border}`, borderRadius: 6, color: C.textPrimary, padding: "8px 10px", fontFamily: font, fontSize: 12 }}>
+              <option value="ap-south-1">ap-south-1</option>
+              <option value="us-east-1">us-east-1</option>
+              <option value="eu-west-1">eu-west-1</option>
+            </select>
+          </div>
+          <div>
+            <div style={{ fontSize: 10, color: C.textMuted, fontFamily: font, marginBottom: 4 }}>STRATEGY</div>
+            <select value={strategy} onChange={e => setStrategy(e.target.value)} style={{ width: "100%", background: C.bg0, border: `1px solid ${C.border}`, borderRadius: 6, color: C.textPrimary, padding: "8px 10px", fontFamily: font, fontSize: 12 }}>
+              <option value="lean">Lean cost</option>
+              <option value="balanced">Balanced</option>
+              <option value="performance">Performance</option>
+            </select>
+          </div>
+        </div>
+
         <button onClick={handleDeploy} disabled={loading || !input.trim()} style={{
           marginTop: 14, width: "100%", padding: "11px 0",
           background: loading ? C.bg3 : C.blue, color: loading ? C.textMuted : "#fff",
@@ -1154,11 +1409,16 @@ function QuickDeployView({ onResourceAdd }) {
           fontWeight: 700, fontSize: 13, cursor: loading ? "not-allowed" : "pointer",
           letterSpacing: 0.5,
         }}>
-          {loading ? "ANALYZING INTENT..." : "⚡ GENERATE INFRASTRUCTURE →"}
+          {loading ? "ANALYZING INTENT..." : "⚡ GENERATE EXECUTIVE DEPLOYMENT PLAN →"}
         </button>
+        {!!deployError && (
+          <div style={{ marginTop: 10, padding: "8px 10px", background: C.redDim, border: `1px solid ${C.red}40`, borderRadius: 6, color: C.red, fontSize: 12, fontFamily: font }}>
+            ⛔ {deployError}
+          </div>
+        )}
       </div>
 
-      {result && !termLines.length && (
+      {result && plan && !termLines.length && (
         <div style={{ background: C.bg2, border: `1px solid ${C.border}`, borderRadius: 12, padding: "1.5rem" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 16 }}>
             <div>
@@ -1167,21 +1427,47 @@ function QuickDeployView({ onResourceAdd }) {
             </div>
             <div style={{ display: "flex", gap: 8 }}>
               <Pill>{result.security}</Pill>
+              <Tag color={plan.confidence >= 85 ? C.green : C.amber} dim={plan.confidence >= 85 ? C.greenDim : C.amberDim}>Confidence {plan.confidence}%</Tag>
+            </div>
+          </div>
+
+          <div style={{
+            marginBottom: 12, padding: "10px 12px",
+            background: C.blueDim, border: `1px solid ${C.blue}40`, borderRadius: 8,
+          }}>
+            <div style={{ fontSize: 11, color: C.blueLight, fontFamily: font, marginBottom: 6 }}>EXECUTIVE SUMMARY</div>
+            <div style={{ display: "grid", gap: 4 }}>
+              {plan.narrative.map((line, i) => (
+                <div key={i} style={{ color: C.textPrimary, fontSize: 12 }}>{line}</div>
+              ))}
+            </div>
+          </div>
+
+          <div style={{ marginBottom: 10 }}>
+            <div style={{ fontSize: 11, color: C.textMuted, fontFamily: font, marginBottom: 6 }}>ARCHITECTURE FLOW</div>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+              {plan.plannedResources.map((r, i) => (
+                <div key={r.id} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <Tag>{r.type}</Tag>
+                  {i < plan.plannedResources.length - 1 && <span style={{ color: C.textMuted }}>→</span>}
+                </div>
+              ))}
             </div>
           </div>
 
           <div style={{ display: "grid", gap: 8, marginBottom: 14 }}>
-            {result.resources.map((r, i) => (
-              <div key={i} style={{
+            {plan.plannedResources.map((r) => (
+              <div key={r.id} style={{
                 background: C.bg0, borderRadius: 8, padding: "10px 12px",
                 display: "flex", alignItems: "flex-start", gap: 12,
                 border: `1px solid ${C.border}`,
               }}>
                 <Tag>{r.type}</Tag>
-                <div>
+                <div style={{ flex: 1 }}>
                   <div style={{ fontSize: 13, color: C.textPrimary, fontFamily: font }}>{r.name}</div>
                   <div style={{ fontSize: 11, color: C.textMuted, marginTop: 3, fontFamily: font }}>{r.detail}</div>
                 </div>
+                <div style={{ fontSize: 11, color: C.amber, fontFamily: font }}>${r.cost.toFixed(2)}</div>
               </div>
             ))}
           </div>
@@ -1196,30 +1482,49 @@ function QuickDeployView({ onResourceAdd }) {
 
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
             <div style={{ fontSize: 12, color: C.textMuted, fontFamily: font }}>
-              <span style={{ color: C.amber }}>◎ {result.cost}</span>
+              <span style={{ color: C.amber }}>◎ ${plan.estimatedCost.toFixed(2)}/month</span>
             </div>
+            <button onClick={handleCopySummary} style={{ background: C.bg3, color: copied ? C.green : C.textSecondary, border: `1px solid ${copied ? C.green : C.border}`, borderRadius: 5, padding: "5px 10px", fontSize: 11, fontFamily: font, cursor: "pointer" }}>
+              {copied ? "✓ COPIED" : "COPY SUMMARY"}
+            </button>
           </div>
 
-          <button onClick={handleExecute} style={{
+          {plan.repoRequired && (
+            <div style={{ marginBottom: 10, padding: "8px 10px", background: repoConnected ? C.greenDim : C.amberDim, border: `1px solid ${repoConnected ? C.green : C.amber}40`, borderRadius: 6, fontSize: 11, color: repoConnected ? C.green : C.amber, fontFamily: font }}>
+              {repoConnected
+                ? `✓ Source connected: ${repoMeta?.name || parseRepoName(repoUrl)} (${repoMeta?.branch || repoBranch})`
+                : "⚠ App deployment requires source repo connection before execution."}
+            </div>
+          )}
+
+          <label style={{ display: "flex", gap: 8, alignItems: "flex-start", marginBottom: 12, cursor: "pointer" }}>
+            <input type="checkbox" checked={approval} onChange={e => setApproval(e.target.checked)} style={{ marginTop: 2 }} />
+            <span style={{ fontSize: 11, color: C.textSecondary, lineHeight: 1.5 }}>
+              I confirm budget and security guardrails for this deployment plan.
+            </span>
+          </label>
+
+          <button onClick={handleExecute} disabled={!approval || (plan.repoRequired && !repoConnected)} style={{
             width: "100%", padding: "11px 0",
-            background: C.green, color: C.bg0,
+            background: approval && (!plan.repoRequired || repoConnected) ? C.green : C.bg3,
+            color: approval && (!plan.repoRequired || repoConnected) ? C.bg0 : C.textMuted,
             border: "none", borderRadius: 6, fontFamily: font,
-            fontWeight: 700, fontSize: 13, cursor: "pointer",
-          }}>DEPLOY NOW →</button>
+            fontWeight: 700, fontSize: 13, cursor: approval && (!plan.repoRequired || repoConnected) ? "pointer" : "not-allowed",
+          }}>{!approval ? "APPROVAL REQUIRED" : plan.repoRequired && !repoConnected ? "CONNECT REPO REQUIRED" : "DEPLOY NOW →"}</button>
         </div>
       )}
 
       {termLines.length > 0 && (
         <div style={{ background: C.bg2, border: `1px solid ${C.border}`, borderRadius: 12, padding: "1.5rem" }}>
           <div style={{ fontSize: 13, fontWeight: 600, color: C.textPrimary, marginBottom: 4 }}>Executing Deployment</div>
-          <div style={{ fontSize: 11, color: C.textMuted, fontFamily: font, marginBottom: 8 }}>Spring Boot → AWS SDK</div>
+          <div style={{ fontSize: 11, color: C.textMuted, fontFamily: font, marginBottom: 8 }}>Spring Boot → Policy Engine → AWS SDK</div>
           <Terminal lines={termLines} speed={180} />
           {deployed && (
             <div style={{
               marginTop: 12, padding: "10px 14px",
               background: C.greenDim, border: `1px solid ${C.green}40`,
               borderRadius: 6, fontSize: 12, color: C.green, fontFamily: font, textAlign: "center",
-            }}>✓ Deployment complete · Resources added to Dashboard</div>
+            }}>✓ Deployment complete · Resources added to Dashboard · Pitch artifact ready</div>
           )}
         </div>
       )}
